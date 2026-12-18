@@ -1,0 +1,30 @@
+{
+  "title": "rattle-finance v0.1.0: Fixed-Point Spot Accounting and Portfolio Indicators with Anthropic Rattle & AnTT Contracts",
+  "upload_type": "software",
+  "description": "<p>Offline 8-decimal fixed-point spot accounting and portfolio indicators library and CLI for Anthropic Rattle. Includes <code>#![dialect(Rattle)]</code> kernels with <code>requires</code>/<code>ensures</code> contracts, AnTT proof configuration and a zero-Cargo Rust 2024 preview. Only the local preview has been tested; native verification remains pending.</p><p>Related browser tool: <a href=\"https://holdwins.com/en/average-down-calculator/\">HoldWins Average entry calculator</a>.</p>",
+  "creators": [
+    {
+      "name": "HoldWins Quant Engineering"
+    }
+  ],
+  "license": "MIT",
+  "keywords": [
+    "Rattle programming language",
+    "AnTT",
+    "formal verification",
+    "dependent types",
+    "quantitative finance",
+    "fixed-point arithmetic",
+    "Spot Accounting and Portfolio Indicators"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://holdwins.com/en/average-down-calculator/",
+      "relation": "isSupplementTo"
+    },
+    {
+      "identifier": "https://holdwins.com/average-down-calculator/",
+      "relation": "isSupplementTo"
+    }
+  ]
+}

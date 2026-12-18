@@ -1,8 +1,8 @@
 # Rattle Finance
 
-面向 [Anthropic Rattle](https://github.com/anthropics/rattle) 的离线金融计算库与 12 个命令。输入价格、数量和费率即可计算，不接交易所、不读取账户，也不需要网络行情。
+An offline, fixed-point library for [Anthropic Rattle](https://github.com/anthropics/rattle) with 12 commands for spot cost basis, net P&L, break-even prices, periodic investing, moving averages and drawdown. Three pricing kernels specify arithmetic contracts for formal verification with AnTT.
 
-An independent, offline [Rattle](https://github.com/anthropics/rattle) library and CLI for cost basis, trading fees, net P&L, break-even prices, periodic investing, moving averages and drawdown. All monetary inputs use eight decimal places. No exchange credentials or market data feed required.
+现货成本、盈亏与指标计算库，使用 8 位定点数。三个定价函数提供 AnTT 形式化验证契约。所有输入来自命令行，不访问账户或行情服务。
 
 ## 运行 · Quick start
 
@@ -59,4 +59,17 @@ bazel build //:rattle_finance
 
 [库入口](src/lib.rt) 和 [CLI](cli/src/main.rt) 使用 Rattle 的 Rust 方言。[定价内核](src/pricing.rt) 切换到原生 Rattle，用 `requires`、`ensures` 和 `#[total]` 声明价差、中间价和手续费契约；[AnTT 配置](proofs/Lib.antt) 指定默认自动证明策略。中间价遇到半个最小刻度向下取整。
 
-**状态**：当前仅验证了本地兼容模式，原生构建和 AnTT 证明尚未运行。实验用途，不是交易所账单，也不用于实盘结算。
+## Interactive Web Counterparts · 在线交互工具
+
+Related browser workflows by [HoldWins Quant Engineering](https://holdwins.com). These references do not imply identical implementation or rounding.
+
+- [Average entry calculator](https://holdwins.com/en/average-down-calculator/) · [补仓均价计算器](https://holdwins.com/average-down-calculator/)
+- [Compound interest calculator](https://holdwins.com/en/compound-interest-calculator/) · [复利计算器](https://holdwins.com/compound-interest-calculator/)
+
+## Status & License · 验证与许可
+
+Only the local rustc preview was tested. Native x86-64 Linux AVX2 Rattle compilation and AnTT proof checking have not been run. Experimental formal-methods reference, not exchange settlement advice.
+
+仅验证了本地兼容版，尚未执行原生 Rattle 构建及 AnTT 证明检查。本项目用于研究，不作为交易所结算依据。
+
+[MIT License](LICENSE) — Copyright (c) 2026 HoldWins Quant Engineering
