@@ -1,0 +1,231 @@
+//! Prices and quantities use eight decimal places. Rates are in basis points.
+pub const SCALE: u64 = 100_000_000;
+pub(crate) const BPS: u64 = 10_000;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidRate,
+    ZeroPrice,
+    ZeroQuantity,
+    BelowPrecision,
+    EmptyPosition,
+    EmptySeries,
+    InvalidPeriod,
+    ZeroCost,
+    CrossedQuote,
+    NoBreakEven,
+    UnreachableTarget,
+    Overflow,
+}
+
+/// Return (spread, midpoint) for a non-crossed order book.
+pub fn quote(bid: u64, ask: u64) -> Result<(u64, u64), Error> {
+    if bid == 0 || ask == 0 {
+        return Err(Error::ZeroPrice);
+    }
+    if bid > ask {
+        return Err(Error::CrossedQuote);
+    }
+    Ok((
+        crate::pricing::spread(bid, ask),
+        crate::pricing::midpoint(bid, ask),
+    ))
+}
+
+// Round nonnegative values half up. The divisor is always positive.
+pub(crate) fn rounded(n: u128, divisor: u64) -> Result<u64, Error> {
+    let d = divisor as u128;
+    let value = n / d + if (n % d) * 2 >= d { 1 } else { 0 };
+    if value > u64::MAX as u128 {
+        return Err(Error::Overflow);
+    }
+    Ok(value as u64)
+}
+
+/// Fee in quote currency on one rounded fill. 10 bps means 0.10%.
+pub fn trading_fee(amount: u64, rate_bps: u64) -> Result<u64, Error> {
+    if rate_bps > BPS {
+        return Err(Error::InvalidRate);
+    }
+    Ok(crate::pricing::fee(amount, rate_bps))
+}
+
+fn fill_value(price: u64, quantity: u64) -> Result<u64, Error> {
+    if price == 0 {
+        return Err(Error::ZeroPrice);
+    }
+    if quantity == 0 {
+        return Err(Error::ZeroQuantity);
+    }
+    let amount = rounded(price as u128 * quantity as u128, SCALE)?;
+    if amount == 0 {
+        return Err(Error::BelowPrecision);
+    }
+    Ok(amount)
+}
+
+/// Long-only spot position. Fees are paid in quote currency, not in the asset.
+#[derive(Debug, Default)]
+pub struct Position {
+    units: u64,
+    weighted_sum: u128,
+    cost: u64,
+    buy_fees: u64,
+}
+
+#[derive(Debug)]
+pub struct Settlement {
+    pub gross_pnl: i128,
+    pub total_fees: u64,
+    pub net_pnl: i128,
+}
+
+impl Position {
+    /// Record a fill atomically: rejected fills leave the position unchanged.
+    pub fn buy(&mut self, price: u64, quantity: u64, rate_bps: u64) -> Result<(), Error> {
+        let amount = fill_value(price, quantity)?;
+        let fee = trading_fee(amount, rate_bps)?;
+        let units = self.units.checked_add(quantity).ok_or(Error::Overflow)?;
+        let cost = self.cost.checked_add(amount).ok_or(Error::Overflow)?;
+        let buy_fees = self.buy_fees.checked_add(fee).ok_or(Error::Overflow)?;
+        // The sum is at most u64::MAX * units, which fits in u128.
+        self.weighted_sum += price as u128 * quantity as u128;
+        self.units = units;
+        self.cost = cost;
+        self.buy_fees = buy_fees;
+        Ok(())
+    }
+
+    pub fn quantity(&self) -> u64 {
+        self.units
+    }
+
+    /// Sum of individually rounded buy amounts, excluding fees.
+    pub fn cost(&self) -> u64 {
+        self.cost
+    }
+
+    /// Quantity-weighted execution price, rounded once, excluding fees.
+    pub fn average_price(&self) -> Result<u64, Error> {
+        if self.units == 0 {
+            return Err(Error::EmptyPosition);
+        }
+        rounded(self.weighted_sum, self.units)
+    }
+
+    /// Smallest valid extra fill that brings the unrounded average to or below target.
+    /// Returns (quantity, cost); (0, 0) means the target is already met.
+    pub fn buy_to_target(&self, target: u64, price: u64) -> Result<(u64, u64), Error> {
+        if self.units == 0 {
+            return Err(Error::EmptyPosition);
+        }
+        if price == 0 || target == 0 {
+            return Err(Error::ZeroPrice);
+        }
+        let limit = target as u128 * self.units as u128;
+        if self.weighted_sum <= limit {
+            return Ok((0, 0));
+        }
+        if price >= target {
+            return Err(Error::UnreachableTarget);
+        }
+        let needed = (self.weighted_sum - limit - 1) / (target - price) as u128 + 1;
+        // The additional order must also be large enough to have a nonzero value.
+        let minimum = (SCALE / 2 - 1) / price + 1;
+        let units = needed.max(minimum as u128);
+        if units > (u64::MAX - self.units) as u128 {
+            return Err(Error::Overflow);
+        }
+        let cost = fill_value(price, units as u64)?;
+        self.cost.checked_add(cost).ok_or(Error::Overflow)?;
+        Ok((units as u64, cost))
+    }
+
+    /// Lowest exit tick whose rounded proceeds cover all purchases and fees.
+    pub fn break_even(&self, sell_bps: u64) -> Result<u64, Error> {
+        if self.units == 0 {
+            return Err(Error::EmptyPosition);
+        }
+        if sell_bps > BPS {
+            return Err(Error::InvalidRate);
+        }
+        if sell_bps == BPS {
+            return Err(Error::NoBreakEven);
+        }
+        // For proceeds x, net = x - floor((x * sell_bps + BPS/2) / BPS).
+        // Invert this integer inequality first, then invert fill rounding.
+        let cost = self.cost as u128 + self.buy_fees as u128;
+        let min_proceeds =
+            ((cost - 1) * BPS as u128 + (BPS / 2) as u128) / (BPS - sell_bps) as u128 + 1;
+        let numerator = min_proceeds * SCALE as u128 - (SCALE / 2) as u128;
+        let price = (numerator - 1) / self.units as u128 + 1;
+        if price > u64::MAX as u128 {
+            return Err(Error::Overflow);
+        }
+        let price = price as u64;
+        self.quote_exit(price, sell_bps)?;
+        Ok(price)
+    }
+
+    /// Quote a full exit without consuming the position. No partial sales.
+    pub fn quote_exit(&self, price: u64, rate_bps: u64) -> Result<Settlement, Error> {
+        if self.units == 0 {
+            return Err(Error::EmptyPosition);
+        }
+        let proceeds = fill_value(price, self.units)?;
+        let sell_fee = trading_fee(proceeds, rate_bps)?;
+        let total_fees = self.buy_fees.checked_add(sell_fee).ok_or(Error::Overflow)?;
+        let gross_pnl = proceeds as i128 - self.cost as i128;
+        Ok(Settlement {
+            gross_pnl,
+            total_fees,
+            net_pnl: gross_pnl - total_fees as i128,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip() {
+        let mut p = Position::default();
+        p.buy(60_000 * SCALE, SCALE / 100, 10).unwrap();
+        p.buy(54_000 * SCALE, SCALE / 50, 10).unwrap();
+        assert_eq!(p.average_price().unwrap(), 56_000 * SCALE);
+        let sale = p.quote_exit(59_000 * SCALE, 10).unwrap();
+        assert_eq!(sale.total_fees, 345_000_000);
+        assert_eq!(sale.net_pnl, 8_655_000_000);
+        assert_eq!(
+            p.quote_exit(56_000 * SCALE, 10).unwrap().net_pnl,
+            -336_000_000
+        );
+    }
+
+    #[test]
+    fn rounding_and_limits() {
+        assert_eq!(trading_fee(5, 1_000).unwrap(), 1);
+        assert_eq!(trading_fee(1, 10_001), Err(Error::InvalidRate));
+        let mut p = Position::default();
+        assert_eq!(p.average_price(), Err(Error::EmptyPosition));
+        p.buy(u64::MAX, SCALE, 0).unwrap();
+        assert_eq!(p.buy(SCALE, SCALE, 0), Err(Error::Overflow));
+        assert_eq!(p.quantity(), SCALE);
+        assert_eq!(p.average_price().unwrap(), u64::MAX);
+    }
+
+    #[test]
+    fn price_thresholds() {
+        assert_eq!(quote(5, 8).unwrap(), (3, 6));
+        let mut p = Position::default();
+        p.buy(100 * SCALE, SCALE, 10).unwrap();
+        assert_eq!(
+            p.buy_to_target(80 * SCALE, 60 * SCALE).unwrap(),
+            (SCALE, 60 * SCALE)
+        );
+        let tick = p.break_even(10).unwrap();
+        assert!(p.quote_exit(tick, 10).unwrap().net_pnl >= 0);
+        assert!(p.quote_exit(tick - 1, 10).unwrap().net_pnl < 0);
+    }
+}

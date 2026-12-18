@@ -1,0 +1,13 @@
+[package]
+name = "rattle-finance"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Optional Rust tooling for editors. Not part of the Rattle build.
+[lib]
+path = "lib.rs"
+
+[[bin]]
+name = "finance"
+path = "../cli/src/commands.rt"

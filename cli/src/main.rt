@@ -1,0 +1,7 @@
+#![dialect(Rust)]
+
+mod commands;
+
+fn main() {
+    commands::main();
+}

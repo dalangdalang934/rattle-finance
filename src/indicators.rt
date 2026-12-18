@@ -1,0 +1,89 @@
+//! Fixed-point price-series indicators.
+
+use crate::spot::rounded;
+use crate::{Error, SCALE};
+
+fn validate(prices: &[u64]) -> Result<(), Error> {
+    if prices.is_empty() {
+        return Err(Error::EmptySeries);
+    }
+    if prices.contains(&0) {
+        return Err(Error::ZeroPrice);
+    }
+    Ok(())
+}
+
+fn mean(window: &[u64]) -> Result<u64, Error> {
+    let mut sum = 0u128;
+    for price in window {
+        sum += *price as u128;
+    }
+    rounded(sum, window.len() as u64)
+}
+
+/// Simple moving average over the final `period` prices.
+pub fn sma(prices: &[u64], period: usize) -> Result<u64, Error> {
+    validate(prices)?;
+    if period == 0 || period > prices.len() {
+        return Err(Error::InvalidPeriod);
+    }
+    mean(&prices[prices.len() - period..])
+}
+
+/// Exponential moving average seeded by the first `period` prices.
+///
+/// Uses alpha = 2 / (period + 1) and rounds to the input precision after
+/// every subsequent price.
+pub fn ema(prices: &[u64], period: usize) -> Result<u64, Error> {
+    validate(prices)?;
+    if period == 0 || period > prices.len() {
+        return Err(Error::InvalidPeriod);
+    }
+    let mut value = mean(&prices[..period])?;
+    let denominator = period as u64 + 1;
+    let old_weight = period as u128 - 1;
+    for price in &prices[period..] {
+        let weighted = *price as u128 * 2 + value as u128 * old_weight;
+        value = rounded(weighted, denominator)?;
+    }
+    Ok(value)
+}
+
+/// Largest peak-to-trough decline as a percentage scaled by `SCALE`.
+///
+/// For example, a 20% decline returns `20 * SCALE`.
+pub fn max_drawdown(prices: &[u64]) -> Result<u64, Error> {
+    validate(prices)?;
+    let mut peak = prices[0];
+    let mut largest = 0u64;
+    for price in &prices[1..] {
+        if *price >= peak {
+            peak = *price;
+            continue;
+        }
+        let decline = peak - *price;
+        let percent = rounded(decline as u128 * 100 * SCALE as u128, peak)?;
+        if percent > largest {
+            largest = percent;
+        }
+    }
+    Ok(largest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moving_averages() {
+        let prices = [10 * SCALE, 20 * SCALE, 30 * SCALE, 70 * SCALE];
+        assert_eq!(sma(&prices, 3).unwrap(), 40 * SCALE);
+        assert_eq!(ema(&prices, 3).unwrap(), 45 * SCALE);
+    }
+
+    #[test]
+    fn drawdown_uses_the_running_peak() {
+        let prices = [100 * SCALE, 80 * SCALE, 120 * SCALE, 90 * SCALE];
+        assert_eq!(max_drawdown(&prices).unwrap(), 25 * SCALE);
+    }
+}

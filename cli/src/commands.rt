@@ -1,0 +1,198 @@
+use rattle_finance::{
+    Error, Position, SCALE, compound, dca, ema, max_drawdown, quote, roi, sma, trading_fee,
+};
+
+const USAGE: &str = "Rattle Finance | 现货与时间序列工具
+  finance avg        PRICE:QTY ...                   持仓均价
+  finance fee        AMOUNT RATE                     单笔手续费
+  finance pnl        EXIT RATE PRICE:QTY ...         全部卖出的净盈亏
+  finance breakeven  RATE PRICE:QTY ...              含买卖费用的最低回本价
+  finance target     TARGET BUY_PRICE PRICE:QTY ...  达到目标均价的最小补仓量
+  finance quote      BID ASK                         买卖价差与中间价
+  finance dca        BUDGET PRICE ...                每期等额定投
+  finance compound   PRINCIPAL PAYMENT RATE PERIODS  复利与期末追加
+  finance roi        COST VALUE                      收益率
+  finance sma        PERIOD PRICE ...                简单移动平均
+  finance ema        PERIOD PRICE ...                指数移动平均
+  finance drawdown   PRICE ...                       最大回撤
+
+RATE uses percent: 0.10 = 0.10% = 10 bps. Prices run oldest to newest.
+Example: ./finance pnl 59000 0.10 60000:0.01 54000:0.02";
+
+fn message(error: Error) -> &'static str {
+    match error {
+        Error::InvalidRate => "rate must be between 0 and 100 percent",
+        Error::ZeroPrice => "price must be positive",
+        Error::ZeroQuantity => "quantity must be positive",
+        Error::BelowPrecision => "fill value rounds to zero at 8 decimal places",
+        Error::EmptyPosition => "provide at least one buy",
+        Error::InvalidPeriod => "invalid window size or compounding period count",
+        Error::EmptySeries => "provide at least one price",
+        Error::ZeroCost => "cost or budget must be positive",
+        Error::CrossedQuote => "ask must be at least the bid",
+        Error::NoBreakEven => "no break-even price at a 100% sell fee",
+        Error::UnreachableTarget => "buy price must be below target average",
+        Error::Overflow => "amount exceeds the supported range",
+    }
+}
+
+// Read decimal digits directly: never pass a price or rate through a float.
+fn decimal(text: &str, places: usize) -> Result<u64, &'static str> {
+    let invalid = "expected a nonnegative decimal number";
+    let (whole, frac) = match text.split_once('.') {
+        Some((_, "")) => return Err(invalid),
+        Some(parts) => parts,
+        None => (text, ""),
+    };
+    if whole.is_empty() {
+        return Err(invalid);
+    }
+    if frac.len() > places {
+        return Err(if places == 2 {
+            "percentage accepts at most 2 decimal places"
+        } else {
+            "prices, quantities and amounts accept at most 8 decimal places"
+        });
+    }
+    let mut value = 0u64;
+    for part in [whole, frac] {
+        for digit in part.bytes() {
+            if !digit.is_ascii_digit() {
+                return Err(invalid);
+            }
+            value = value.checked_mul(10).ok_or("number too large")?;
+            value = value
+                .checked_add((digit - b'0') as u64)
+                .ok_or("number too large")?;
+        }
+    }
+    for _ in frac.len()..places {
+        value = value.checked_mul(10).ok_or("number too large")?;
+    }
+    Ok(value)
+}
+
+fn display(value: i128) -> String {
+    let sign = if value < 0 { "-" } else { "" };
+    let n = value.unsigned_abs();
+    let scale = SCALE as u128;
+    format!("{}{}.{:08}", sign, n / scale, n % scale)
+}
+
+fn prices(args: &[String]) -> Result<Vec<u64>, &'static str> {
+    let mut result = Vec::new();
+    for arg in args {
+        result.push(decimal(arg, 8)?);
+    }
+    Ok(result)
+}
+
+fn position(fills: &[String], rate: u64) -> Result<Position, &'static str> {
+    let mut p = Position::default();
+    for fill in fills {
+        let (price, qty) = fill.split_once(':').ok_or("expected PRICE:QTY")?;
+        p.buy(decimal(price, 8)?, decimal(qty, 8)?, rate)
+            .map_err(message)?;
+    }
+    Ok(p)
+}
+
+fn show_position(p: &Position) -> Result<(), &'static str> {
+    let average = p.average_price().map_err(message)?;
+    println!("quantity = {}", display(p.quantity() as i128));
+    println!("cost = {}", display(p.cost() as i128));
+    println!("average_price = {}", display(average as i128));
+    Ok(())
+}
+
+fn run(args: &[String]) -> Result<(), &'static str> {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let command = args[0].as_str();
+    let a = &args[1..];
+    match command {
+        "avg" if !a.is_empty() => show_position(&position(a, 0)?)?,
+        "fee" if a.len() == 2 => {
+            let fee = trading_fee(decimal(&a[0], 8)?, decimal(&a[1], 2)?).map_err(message)?;
+            println!("fee = {}", display(fee as i128));
+        }
+        "pnl" if a.len() >= 3 => {
+            let rate = decimal(&a[1], 2)?;
+            let p = position(&a[2..], rate)?;
+            let sale = p.quote_exit(decimal(&a[0], 8)?, rate).map_err(message)?;
+            show_position(&p)?;
+            println!("gross_pnl = {}", display(sale.gross_pnl));
+            println!("total_fees = {}", display(sale.total_fees as i128));
+            println!("net_pnl = {}", display(sale.net_pnl));
+        }
+        "breakeven" if a.len() >= 2 => {
+            let rate = decimal(&a[0], 2)?;
+            let price = position(&a[1..], rate)?.break_even(rate).map_err(message)?;
+            println!("break_even_price = {}", display(price as i128));
+        }
+        "target" if a.len() >= 3 => {
+            let p = position(&a[2..], 0)?;
+            let (qty, cost) = p
+                .buy_to_target(decimal(&a[0], 8)?, decimal(&a[1], 8)?)
+                .map_err(message)?;
+            println!("additional_quantity = {}", display(qty as i128));
+            println!("additional_cost = {}", display(cost as i128));
+        }
+        "quote" if a.len() == 2 => {
+            let (spread, midpoint) =
+                quote(decimal(&a[0], 8)?, decimal(&a[1], 8)?).map_err(message)?;
+            println!("spread = {}", display(spread as i128));
+            println!("midpoint = {}", display(midpoint as i128));
+        }
+        "dca" if a.len() >= 2 => {
+            let plan = dca(decimal(&a[0], 8)?, &prices(&a[1..])?).map_err(message)?;
+            show_position(&plan.position)?;
+            println!("budget = {}", display(plan.budget as i128));
+            println!("cash_left = {}", display(plan.cash as i128));
+        }
+        "compound" if a.len() == 4 => {
+            let periods = a[3].parse::<u64>().map_err(|_| "expected whole periods")?;
+            let balance = compound(
+                decimal(&a[0], 8)?,
+                decimal(&a[1], 8)?,
+                decimal(&a[2], 2)?,
+                periods,
+            )
+            .map_err(message)?;
+            println!("balance = {}", display(balance as i128));
+        }
+        "roi" if a.len() == 2 => {
+            let percent = roi(decimal(&a[0], 8)?, decimal(&a[1], 8)?).map_err(message)?;
+            println!("roi = {}%", display(percent));
+        }
+        "sma" | "ema" if a.len() >= 2 => {
+            let period = a[0]
+                .parse::<usize>()
+                .map_err(|_| "expected whole periods")?;
+            let series = prices(&a[1..])?;
+            let value = if command == "sma" {
+                sma(&series, period)
+            } else {
+                ema(&series, period)
+            }
+            .map_err(message)?;
+            println!("{command} = {}", display(value as i128));
+        }
+        "drawdown" if !a.is_empty() => {
+            let percent = max_drawdown(&prices(a)?).map_err(message)?;
+            println!("max_drawdown = {}%", display(percent as i128));
+        }
+        _ => return Err(USAGE),
+    }
+    Ok(())
+}
+
+pub fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(error) = run(&args) {
+        eprintln!("{error}");
+        std::process::exit(2);
+    }
+}

@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -eu
+cd "$(dirname "$0")"
+
+platform="$(uname -s)-$(uname -m)"
+case "${1:-}" in
+  --native) mode=native; shift ;;
+  --local)  mode=local; shift ;;
+  *) if [[ "$platform" == Linux-x86_64 ]]; then mode=native; else mode=local; fi ;;
+esac
+
+if [[ "$mode" == native ]]; then
+  if [[ "$platform" != Linux-x86_64 ]]; then
+    echo "Native Rattle needs x86-64 Linux + AVX2; detected $platform. No fallback." >&2
+    exit 1
+  fi
+  if ! command -v bazel >/dev/null || [[ ! -x ../anthropics-rattle/rattle/build/rattle ]]; then
+    echo "Set up Bazel and ../anthropics-rattle/rattle/build/rattle first (see README.md)." >&2
+    exit 1
+  fi
+  if [[ "${1:-}" == test ]]; then exec bazel test //:finance_test; fi
+  exec bazel run //cli:finance -- "$@"
+fi
+
+echo "Local preview: rustc, not native Rattle. No proof checking." >&2
+out=target/local
+mkdir -p "$out"
+if [[ "${1:-}" == test ]]; then
+  rustc --edition=2024 --test compat/lib.rs -o "$out/tests"
+  exec "$out/tests"
+fi
+for source in finance compat/lib.rs src/*.rt cli/src/*.rt; do
+  if [[ ! -x "$out/finance" || "$source" -nt "$out/finance" ]]; then
+    rustc --edition=2024 --crate-type=rlib --crate-name=rattle_finance compat/lib.rs \
+      -o "$out/librattle_finance.rlib"
+    rustc --edition=2024 cli/src/commands.rt --extern "rattle_finance=$out/librattle_finance.rlib" \
+      -o "$out/finance"
+    break
+  fi
+done
+exec "$out/finance" "$@"

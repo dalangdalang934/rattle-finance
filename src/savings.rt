@@ -1,0 +1,105 @@
+use crate::spot::{BPS, rounded};
+use crate::{Error, Position, SCALE};
+
+const MAX_PERIODS: u64 = 10_000;
+
+/// Percentage return, scaled by `SCALE`. A 20% return is `20 * SCALE`.
+pub fn roi(cost: u64, value: u64) -> Result<i128, Error> {
+    if cost == 0 {
+        return Err(Error::ZeroCost);
+    }
+
+    let (gain, negative) = if value >= cost {
+        (value - cost, false)
+    } else {
+        (cost - value, true)
+    };
+    // Percentage can exceed u64 for a very small starting cost.
+    let percent = ((gain as u128 * 100 * SCALE as u128 + cost as u128 / 2) / cost as u128) as i128;
+    Ok(if negative { -percent } else { percent })
+}
+
+/// Compound once per period, then add the end-of-period payment.
+pub fn compound(principal: u64, payment: u64, rate_bps: u64, periods: u64) -> Result<u64, Error> {
+    if rate_bps > BPS {
+        return Err(Error::InvalidRate);
+    }
+    if periods > MAX_PERIODS {
+        return Err(Error::InvalidPeriod);
+    }
+
+    let mut balance = principal;
+    for _ in 0..periods {
+        let interest = rounded(balance as u128 * rate_bps as u128, BPS)?;
+        balance = balance
+            .checked_add(interest)
+            .and_then(|value| value.checked_add(payment))
+            .ok_or(Error::Overflow)?;
+    }
+    Ok(balance)
+}
+
+/// Fixed-budget purchases with unspent sub-unit cash kept separately.
+#[derive(Debug)]
+pub struct Dca {
+    pub position: Position,
+    pub budget: u64,
+    pub cash: u64,
+}
+
+pub fn dca(amount: u64, prices: &[u64]) -> Result<Dca, Error> {
+    if amount == 0 {
+        return Err(Error::ZeroCost);
+    }
+    if prices.is_empty() {
+        return Err(Error::EmptySeries);
+    }
+
+    let budget = amount
+        .checked_mul(prices.len() as u64)
+        .ok_or(Error::Overflow)?;
+    let mut position = Position::default();
+    for &price in prices {
+        if price == 0 {
+            return Err(Error::ZeroPrice);
+        }
+        let quantity = (amount as u128 * SCALE as u128) / price as u128;
+        if quantity == 0 {
+            return Err(Error::BelowPrecision);
+        }
+        if quantity > u64::MAX as u128 {
+            return Err(Error::Overflow);
+        }
+        position.buy(price, quantity as u64, 0)?;
+    }
+
+    let cash = budget - position.cost();
+    Ok(Dca {
+        position,
+        budget,
+        cash,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn return_and_compounding() {
+        assert_eq!(roi(100 * SCALE, 120 * SCALE).unwrap(), 20 * SCALE as i128);
+        assert_eq!(roi(100 * SCALE, 80 * SCALE).unwrap(), -20 * SCALE as i128);
+        assert_eq!(
+            compound(100 * SCALE, 10 * SCALE, 1_000, 2).unwrap(),
+            142 * SCALE
+        );
+    }
+
+    #[test]
+    fn dca_keeps_unspent_cash() {
+        let result = dca(10 * SCALE, &[3 * SCALE, 6 * SCALE]).unwrap();
+        assert_eq!(result.budget, 20 * SCALE);
+        assert_eq!(result.position.quantity(), 499_999_999);
+        assert_eq!(result.position.cost() + result.cash, result.budget);
+    }
+}

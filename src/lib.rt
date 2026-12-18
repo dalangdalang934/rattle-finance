@@ -1,0 +1,10 @@
+//! Offline fixed-point finance library. The pricing kernel uses plain Rattle.
+#![dialect(Rust)]
+
+mod indicators;
+mod pricing;
+mod savings;
+mod spot;
+pub use indicators::{ema, max_drawdown, sma};
+pub use savings::{Dca, compound, dca, roi};
+pub use spot::{Error, Position, SCALE, Settlement, quote, trading_fee};

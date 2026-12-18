@@ -1,0 +1,4 @@
+target/
+/bazel-*
+/.omx/
+.DS_Store
